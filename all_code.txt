@@ -1,0 +1,1195 @@
+=== D:\smart-access-platform\app\database.py ===  
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+
+DATABASE_URL = "postgresql+psycopg2://postgres:123456@localhost:5432/smart_access"
+
+engine = create_engine(
+    DATABASE_URL,
+    echo=True,
+)
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine,
+)
+
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+SQLALCHEMY_DATABASE_URL = "postgresql://postgres:123456@localhost:5432/smart_access"
+print("DB:", SQLALCHEMY_DATABASE_URL)=== D:\smart-access-platform\app\main.py ===  
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.init_db import init_db
+from app.routers import auth
+from app.routers import lock
+from app.api.attendance import router as attendance_router
+from app.api.export import router as export_router
+
+app = FastAPI(debug=True)
+
+# load router
+app.include_router(lock.router)
+app.include_router(auth.router)
+app.include_router(attendance_router)
+app.include_router(export_router)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+@app.get("/")
+def root():
+    return {"message": "Smart Access Platform Running"}=== D:\smart-access-platform\app\__init__.py ===  
+
+
+
+=== D:\smart-access-platform\app\api\attendance.py ===  
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+from datetime import date
+from app.database import get_db
+from app.services.attendance_service import generate_attendance
+from app.models.attendance import Attendance
+from fastapi.responses import FileResponse
+from openpyxl import Workbook
+
+print("ATTENDANCE FILE LOADED")
+router = APIRouter()
+
+# 1️⃣ tạo dữ liệu chấm công
+@router.post("/generate-attendance")
+def generate(db: Session = Depends(get_db)):
+    generate_attendance(db)
+    return {"message": "attendance generated"}
+
+
+# 2️⃣ lấy dữ liệu + tính giờ + tính lương
+@router.get("/attendance")
+def get_attendance(db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .order_by(Attendance.work_date.desc(), Attendance.username)\
+        .all()
+
+    result = []
+
+    for r in records:
+
+        # tính số giờ làm
+        if r.check_in and r.check_out:
+            duration = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            duration = 0
+
+        # tính lương (20k/giờ)
+        salary_per_hour = 20000
+        salary = duration * salary_per_hour
+
+        result.append({
+            "username": r.username,
+            "work_date": r.work_date,
+            "check_in": r.check_in,
+            "check_out": r.check_out,
+            "hours": round(duration, 2),
+            "salary": int(salary)
+        })
+
+    return result
+
+
+# 3️⃣ lọc theo ngày + tính lương
+@router.get("/attendance-by-date")
+def get_attendance_by_date(work_date: date, db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .filter(Attendance.work_date == work_date)\
+        .order_by(Attendance.username)\
+        .all()
+
+    result = []
+
+    for r in records:
+
+        if r.check_in and r.check_out:
+            duration = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            duration = 0
+
+        salary_per_hour = 20000
+        salary = duration * salary_per_hour
+
+        result.append({
+            "username": r.username,
+            "work_date": r.work_date,
+            "check_in": r.check_in,
+            "check_out": r.check_out,
+            "hours": round(duration, 2),
+            "salary": int(salary)
+        })
+
+    return result
+@router.get("/export-excel")
+def export_excel(db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .order_by(Attendance.work_date.desc())\
+        .all()
+
+    wb = Workbook()
+    ws = wb.active
+
+    ws.append(["Username", "Ngày", "Check-in", "Check-out", "Giờ làm", "Lương"])
+
+    for r in records:
+        if r.check_in and r.check_out:
+            duration = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            duration = 0
+
+        salary = duration * 20000
+
+        ws.append([
+            r.username,
+            str(r.work_date),
+            str(r.check_in),
+            str(r.check_out),
+            round(duration, 2),
+            int(salary)
+        ])
+
+    file_name = "attendance.xlsx"
+    wb.save(file_name)
+
+    return FileResponse(file_name, filename=file_name)
+
+from sqlalchemy import extract
+
+
+
+
+from sqlalchemy import extract
+
+@router.get("/salary-month")
+def salary_month(month: int, year: int, db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .filter(
+            extract('month', Attendance.work_date) == month,
+            extract('year', Attendance.work_date) == year
+        ).all()
+
+    result = {}
+
+    for r in records:
+
+        # tính giờ làm
+        if r.check_in and r.check_out:
+            hours = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            hours = 0
+
+        # tính lương
+        salary = hours * 20000
+
+        # cộng dồn theo user
+        if r.username not in result:
+            result[r.username] = 0
+
+        result[r.username] += int(salary)
+
+    return result
+
+from app.models.employee import Employee
+
+
+@router.get("/attendance")
+def get_attendance(db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .order_by(Attendance.work_date.desc(), Attendance.username)\
+        .all()
+
+    result = []
+
+    for r in records:
+
+        # tính giờ làm
+        if r.check_in and r.check_out:
+
+    # ❗ nếu ngày bị lệch → bỏ qua
+            if r.check_in.date() != r.work_date:
+                duration = 0
+            else:
+                duration = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            duration = 0
+
+        # 👉 THÊM ĐOẠN NÀY (tính công)
+        if duration >= 8:
+            work_day = 1
+        elif duration >= 4:
+            work_day = 0.5
+        else:
+            work_day = 0
+
+        # tính lương (ví dụ)
+        salary_per_hour = 20000
+        salary = duration * salary_per_hour
+
+        # 👉 thêm vào result (chỗ này)
+        result.append({
+        "username": r.username,
+        "work_date": r.work_date,
+        "check_in": r.check_in,
+        "check_out": r.check_out,
+        "hours": round(duration, 2),
+        "salary": int(duration * 20000),
+        "work_day": work_day
+})
+
+    return result
+
+=== D:\smart-access-platform\app\api\export.py ===  
+from fastapi import APIRouter, Depends
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+from app.database import SessionLocal
+from app.models.attendance import Attendance
+import pandas as pd
+
+router = APIRouter()
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@router.get("/export")
+def export_excel(db: Session = Depends(get_db)):
+
+    data = db.query(Attendance).all()
+
+    rows = []
+    for d in data:
+        rows.append({
+            "username": d.username,
+            "date": str(d.work_date),
+            "check_in": str(d.check_in),
+            "check_out": str(d.check_out)
+        })
+
+    df = pd.DataFrame(rows)
+
+    file_path = "attendance.xlsx"
+    df.to_excel(file_path, index=False)
+
+    return FileResponse(
+        path=file_path,
+        filename="attendance.xlsx",
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )=== D:\smart-access-platform\app\core\database.py ===  
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+engine = create_engine(DATABASE_URL)
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine
+)
+
+Base = declarative_base()
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+=== D:\smart-access-platform\app\core\deps.py ===  
+from fastapi.security import OAuth2PasswordBearer
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
+=== D:\smart-access-platform\app\core\init_db.py ===  
+from app.core.database import Base, engine
+import app.models
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+=== D:\smart-access-platform\app\core\permission_dependency.py ===  
+from fastapi import Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.permission_service import get_user_permissions
+from app.core.security import get_current_user  # function lấy user từ JWT
+from app.models.user import User
+
+
+def require_permission(permission_code: str):
+    """
+    Dependency kiểm tra user có permission hay không
+    """
+
+    def permission_checker(
+        current_user: User = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ):
+        permissions = get_user_permissions(current_user, db)
+
+        if permission_code not in permissions:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to perform this action"
+            )
+
+        return True
+
+    return permission_checker
+=== D:\smart-access-platform\app\core\permission_service.py ===  
+from sqlalchemy.orm import Session
+from app.models.rbac import RolePermission, UserRole, Permission
+
+
+def get_user_permissions(user, db: Session):
+    """
+    Lấy tất cả permission code của user thông qua role
+    """
+
+    permissions = (
+        db.query(Permission.code)
+        .join(RolePermission, Permission.id == RolePermission.permission_id)
+        .join(UserRole, RolePermission.role_id == UserRole.role_id)
+        .filter(UserRole.user_id == user.id)
+        .all()
+    )
+
+    return {p[0] for p in permissions}
+=== D:\smart-access-platform\app\core\security.py ===  
+from datetime import datetime, timedelta
+from typing import Optional
+
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models.user import User
+
+# =========================
+# Password Hashing
+# =========================
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+# =========================
+# JWT Config
+# =========================
+
+SECRET_KEY = "super-secret-key"  # đổi sau khi production
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+
+    expire = datetime.utcnow() + (
+        expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+# =========================
+# Current User
+# =========================
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    email: str = payload.get("sub")
+
+    if email is None:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    user = db.query(User).filter(User.email == email).first()
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found")
+
+    return user=== D:\smart-access-platform\app\core\__init__.py ===  
+
+
+=== D:\smart-access-platform\app\integrations\ttlock\client.py ===  
+import requests
+from typing import Dict, Any, Optional
+from datetime import datetime
+
+from .config import TTLOCK_BASE_URL
+
+
+class TTLockAPIError(Exception):
+    """Custom exception for TTLock API errors"""
+    pass
+
+
+class TTLockClient:
+
+    def __init__(self, client_id: str, client_secret: str):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.base_url = TTLOCK_BASE_URL
+        self.timeout = 10  # seconds
+
+    # =========================
+    # AUTH
+    # =========================
+
+    def get_access_token(self) -> Dict[str, Any]:
+        """
+        Get new access token using client credentials
+        """
+        url = f"{self.base_url}/oauth2/token"
+
+        payload = {
+            "clientId": self.client_id,
+            "clientSecret": self.client_secret,
+            "grant_type": "client_credentials"
+        }
+
+        response = requests.post(url, data=payload, timeout=self.timeout)
+
+        if response.status_code != 200:
+            raise TTLockAPIError(f"Failed to get access token: {response.text}")
+
+        return response.json()
+
+    def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
+        """
+        Refresh expired access token
+        """
+        url = f"{self.base_url}/oauth2/token"
+
+        payload = {
+            "clientId": self.client_id,
+            "clientSecret": self.client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token"
+        }
+
+        response = requests.post(url, data=payload, timeout=self.timeout)
+
+        if response.status_code != 200:
+            raise TTLockAPIError(f"Failed to refresh token: {response.text}")
+
+        return response.json()
+
+    # =========================
+    # LOCK APIs
+    # =========================
+
+    def get_lock_list(self, access_token: str, page_no: int = 1, page_size: int = 50) -> Dict[str, Any]:
+        """
+        Get list of locks
+        """
+        url = f"{self.base_url}/v3/lock/list"
+
+        params = {
+            "accessToken": access_token,
+            "pageNo": page_no,
+            "pageSize": page_size,
+            "date": int(datetime.utcnow().timestamp() * 1000)
+        }
+
+        response = requests.get(url, params=params, timeout=self.timeout)
+
+        if response.status_code != 200:
+            raise TTLockAPIError(f"Failed to get lock list: {response.text}")
+
+        return response.json()
+
+    def unlock_lock(self, access_token: str, lock_id: int) -> Dict[str, Any]:
+        """
+        Unlock specific lock
+        """
+        url = f"{self.base_url}/v3/lock/unlock"
+
+        payload = {
+            "accessToken": access_token,
+            "lockId": lock_id,
+            "date": int(datetime.utcnow().timestamp() * 1000)
+        }
+
+        response = requests.post(url, data=payload, timeout=self.timeout)
+
+        if response.status_code != 200:
+            raise TTLockAPIError(f"Failed to unlock lock: {response.text}")
+
+        return response.json()=== D:\smart-access-platform\app\integrations\ttlock\config.py ===  
+import os
+
+TTLOCK_BASE_URL = os.getenv("TTLOCK_BASE_URL", "https://api.ttlock.com")=== D:\smart-access-platform\app\integrations\ttlock\mapper.py ===  
+from app.models.lock import Lock
+
+
+def map_ttlock_to_lock_model(ttlock_data: dict, organization_id: int, branch_id: int | None = None) -> dict:
+    """
+    Map TTLock API response to internal Lock model fields
+    """
+
+    return {
+        "organization_id": organization_id,
+        "branch_id": branch_id,
+        "provider": "ttlock",
+        "provider_lock_id": str(ttlock_data.get("lockId")),
+        "name": ttlock_data.get("lockName"),
+        "battery_level": ttlock_data.get("electricQuantity"),
+        "is_online": ttlock_data.get("isOnline") == 1,
+    }=== D:\smart-access-platform\app\integrations\ttlock\service.py ===  
+from datetime import datetime, timedelta
+from sqlalchemy.orm import Session
+from app.models.ttlock_account import TTLockAccount
+from app.models.lock import Lock
+from app.models.access_log import AccessLog
+from app.integrations.ttlock.client import TTLockClient, TTLockAPIError
+from app.integrations.ttlock.mapper import map_ttlock_to_lock_model
+
+
+class TTLockService:
+
+    def __init__(self, db: Session):
+        self.db = db
+
+    # =============================
+    # TOKEN HANDLING
+    # =============================
+
+    def _get_ttlock_account(self, organization_id: int) -> TTLockAccount:
+        account = (
+            self.db.query(TTLockAccount)
+            .filter(TTLockAccount.organization_id == organization_id)
+            .first()
+        )
+
+        if not account:
+            raise Exception("TTLock account not configured for organization")
+
+        return account
+
+    def _ensure_valid_token(self, account: TTLockAccount) -> str:
+        """
+        Check if token expired → refresh if needed
+        """
+
+        if account.expires_at and account.expires_at > datetime.utcnow():
+            return account.access_token
+
+        client = TTLockClient(
+            client_id=account.organization.ttlock_client_id,
+            client_secret=account.organization.ttlock_client_secret
+        )
+
+        token_data = client.refresh_access_token(account.refresh_token)
+
+        account.access_token = token_data["access_token"]
+        account.refresh_token = token_data["refresh_token"]
+        account.expires_at = datetime.utcnow() + timedelta(seconds=token_data["expires_in"])
+
+        self.db.commit()
+
+        return account.access_token
+
+    # =============================
+    # SYNC LOCKS
+    # =============================
+
+    def sync_locks(self, organization_id: int):
+        account = self._get_ttlock_account(organization_id)
+        access_token = self._ensure_valid_token(account)
+
+        client = TTLockClient(
+            client_id=account.organization.ttlock_client_id,
+            client_secret=account.organization.ttlock_client_secret
+        )
+
+        data = client.get_lock_list(access_token)
+
+        lock_list = data.get("list", [])
+
+        for item in lock_list:
+            provider_lock_id = str(item.get("lockId"))
+
+            existing = (
+                self.db.query(Lock)
+                .filter(
+                    Lock.provider == "ttlock",
+                    Lock.provider_lock_id == provider_lock_id,
+                    Lock.organization_id == organization_id
+                )
+                .first()
+            )
+
+            mapped_data = map_ttlock_to_lock_model(
+                item,
+                organization_id=organization_id
+            )
+
+            if existing:
+                for key, value in mapped_data.items():
+                    setattr(existing, key, value)
+            else:
+                new_lock = Lock(**mapped_data)
+                self.db.add(new_lock)
+
+        self.db.commit()
+
+        return {"message": "Locks synced successfully"}
+
+    # =============================
+    # UNLOCK
+    # =============================
+
+    def unlock_lock(self, organization_id: int, user_id: int, lock_id: int):
+
+        lock = (
+            self.db.query(Lock)
+            .filter(
+                Lock.id == lock_id,
+                Lock.organization_id == organization_id
+            )
+            .first()
+        )
+
+        if not lock:
+            raise Exception("Lock not found")
+
+        account = self._get_ttlock_account(organization_id)
+        access_token = self._ensure_valid_token(account)
+
+        client = TTLockClient(
+            client_id=account.organization.ttlock_client_id,
+            client_secret=account.organization.ttlock_client_secret
+        )
+
+        try:
+            result = client.unlock_lock(
+                access_token=access_token,
+                lock_id=int(lock.provider_lock_id)
+            )
+
+            status = "success"
+
+        except TTLockAPIError:
+            result = {"error": "Unlock failed"}
+            status = "failed"
+
+        log = AccessLog(
+            user_id=user_id,
+            lock_id=lock.id,
+            action="unlock",
+            status=status,
+            source="web"
+        )
+
+        self.db.add(log)
+        self.db.commit()
+
+        return result=== D:\smart-access-platform\app\models\attendance.py ===  
+from sqlalchemy import Column, Integer, String, Date, DateTime
+from app.database import Base
+from sqlalchemy import extract
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+from app.database import get_db
+
+router = APIRouter()
+class Attendance(Base):
+    __tablename__ = "attendance"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String)
+    work_date = Column(Date)
+    check_in = Column(DateTime)
+    check_out = Column(DateTime)
+
+
+from sqlalchemy import extract
+
+@router.get("/salary-month")
+def salary_month(month: int, year: int, db: Session = Depends(get_db)):
+
+    records = db.query(Attendance)\
+        .filter(
+            extract('month', Attendance.work_date) == month,
+            extract('year', Attendance.work_date) == year
+        ).all()
+
+    result = {}
+
+    for r in records:
+
+        if r.check_in and r.check_out:
+            hours = (r.check_out - r.check_in).total_seconds() / 3600
+        else:
+            hours = 0
+
+        salary = hours * 20000
+
+        if r.username not in result:
+            result[r.username] = 0
+
+        result[r.username] += salary
+
+    return result
+
+from sqlalchemy import extract
+
+@router.get("/salary-month")
+def salary_month(month: int, year: int, db: Session = Depends(get_db)):
+
+    records = db.query(Attendance).all()
+
+    result = {}
+
+    for r in records:
+
+        if r.work_date.month == month and r.work_date.year == year:
+
+            if r.check_in and r.check_out:
+                duration = (r.check_out - r.check_in).total_seconds() / 3600
+            else:
+                duration = 0
+
+            if duration >= 8:
+                work_day = 1
+            elif duration >= 4:
+                work_day = 0.5
+            else:
+                work_day = 0
+
+            salary = duration * 20000
+
+            if r.username not in result:
+                result[r.username] = {
+                    "salary": 0,
+                    "work_day": 0
+                }
+
+            result[r.username]["salary"] += int(salary)
+            result[r.username]["work_day"] += work_day
+
+    return result=== D:\smart-access-platform\app\models\base.py ===  
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()=== D:\smart-access-platform\app\models\branch.py ===  
+from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy.orm import relationship
+from app.models.base import Base
+
+class Branch(Base):
+    __tablename__ = "branches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+
+    organization = relationship("Organization", back_populates="branches")
+    users = relationship("User", back_populates="branch")
+=== D:\smart-access-platform\app\models\employee.py ===  
+from sqlalchemy import Column, Integer, String
+from app.models.base import Base
+
+class Employee(Base):
+    __tablename__ = "employees"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True)
+    salary_per_hour = Column(Integer)=== D:\smart-access-platform\app\models\lock.py ===  
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey
+from sqlalchemy.sql import func
+from app.models.base import Base
+
+
+class Lock(Base):
+    __tablename__ = "locks"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    # ID từ TTLock
+    external_id = Column(Integer, unique=True, index=True, nullable=False)
+
+    name = Column(String, nullable=False)
+    mac = Column(String, nullable=True)
+    battery = Column(Integer, nullable=True)
+
+    is_online = Column(Boolean, default=False)
+
+    organization_id = Column(Integer, ForeignKey("organizations.id"))
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())=== D:\smart-access-platform\app\models\lock_record.py ===  
+from sqlalchemy import Column, Integer, BigInteger, String
+from app.models.base import Base
+
+
+class LockRecord(Base):
+    __tablename__ = "lock_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    record_id = Column(BigInteger)
+    lock_id = Column(BigInteger)
+    username = Column(String)
+    unlock_time = Column(BigInteger)
+    open_type = Column(Integer)=== D:\smart-access-platform\app\models\organization.py ===  
+from sqlalchemy import Column, Integer, String, DateTime
+from sqlalchemy.sql import func
+from sqlalchemy.orm import relationship
+from app.models.base import Base
+
+class Organization(Base):
+    __tablename__ = "organizations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    branches = relationship("Branch", back_populates="organization")
+    users = relationship("User", back_populates="organization")
+=== D:\smart-access-platform\app\models\rbac.py ===  
+from sqlalchemy import Column, Integer, String, ForeignKey
+from app.models.base import Base
+
+
+class Permission(Base):
+    __tablename__ = "permissions"
+
+    id = Column(Integer, primary_key=True)
+    code = Column(String, unique=True, index=True)
+    name = Column(String)
+    module = Column(String)
+
+
+class Role(Base):
+    __tablename__ = "roles"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String)
+
+    organization_id = Column(
+        Integer,
+        ForeignKey("organizations.id"),
+        nullable=False
+    )
+
+
+class RolePermission(Base):
+    __tablename__ = "role_permissions"
+
+    id = Column(Integer, primary_key=True)
+    role_id = Column(Integer, ForeignKey("roles.id"))
+    permission_id = Column(Integer, ForeignKey("permissions.id"))
+
+
+class UserRole(Base):
+    __tablename__ = "user_roles"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    role_id = Column(Integer, ForeignKey("roles.id"))
+
+=== D:\smart-access-platform\app\models\ttlock_account.py ===  
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
+from sqlalchemy.sql import func
+from app.models.base import Base
+
+
+class TTLockAccount(Base):
+    __tablename__ = "ttlock_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    organization_id = Column(Integer, ForeignKey("organizations.id"))
+
+    username = Column(String, nullable=False)
+    access_token = Column(String, nullable=True)
+    refresh_token = Column(String, nullable=True)
+    expires_in = Column(Integer, nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())=== D:\smart-access-platform\app\models\user.py ===  
+from sqlalchemy import Column, Integer, String, ForeignKey, Boolean
+from sqlalchemy.orm import relationship
+from app.models.base import Base
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, nullable=False)
+    hashed_password = Column(String, nullable=False)
+
+    role = Column(String, default="staff")  # admin / manager / staff
+    is_active = Column(Boolean, default=True)
+
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=True)
+
+    organization = relationship("Organization", back_populates="users")
+    branch = relationship("Branch", back_populates="users")
+=== D:\smart-access-platform\app\models\__init__.py ===  
+from .base import Base
+from .organization import Organization
+from .user import User
+from .ttlock_account import TTLockAccount
+from .lock import Lock
+from .branch import Branch
+from .rbac import Permission, Role, RolePermission, UserRole
+from .lock_record import LockRecord=== D:\smart-access-platform\app\routers\auth.py ===  
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import verify_password, create_access_token
+from app.models.user import User
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+@router.post("/login")
+def login(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(
+        User.email == form_data.username
+    ).first()
+
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if not verify_password(
+        form_data.password,
+        user.hashed_password  # <-- sửa tại đây
+    ):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    access_token = create_access_token(
+        data={"sub": user.email}
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer"
+    }=== D:\smart-access-platform\app\routers\lock.py ===  
+from fastapi import APIRouter, Depends
+from app.core.permission_dependency import require_permission
+
+router = APIRouter(prefix="/locks", tags=["locks"])
+
+
+@router.post("/unlock")
+def unlock_lock(
+    allowed: bool = Depends(require_permission("lock.unlock"))
+):
+    return {"message": "Lock unlocked successfully"}
+=== D:\smart-access-platform\app\routers\users.py ===  
+from fastapi import APIRouter, Depends, HTTPException
+from jose import JWTError, jwt
+from app.core.security import SECRET_KEY, ALGORITHM
+from app.core.deps import oauth2_scheme
+
+router = APIRouter(prefix="/users", tags=["Users"])
+
+
+@router.get("/me")
+def get_me(token: str = Depends(oauth2_scheme)):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        if email is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return {"email": email}
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+=== D:\smart-access-platform\app\routers\__init__.py ===  
+
+=== D:\smart-access-platform\app\schemas\auth.py ===  
+from pydantic import BaseModel, EmailStr
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+=== D:\smart-access-platform\app\schemas\user.py ===  
+from pydantic import BaseModel, EmailStr
+
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+
+=== D:\smart-access-platform\app\schemas\__init__.py ===  
+from .user import UserLogin
+
+
+=== D:\smart-access-platform\app\services\attendance_service.py ===  
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+from datetime import datetime
+from app.models.lock_record import LockRecord
+from app.models.attendance import Attendance
+
+def generate_attendance(db: Session):
+    records = db.query(
+        LockRecord.username,
+        func.date(func.to_timestamp(LockRecord.unlock_time / 1000)).label("work_date"),
+        func.min(func.to_timestamp(LockRecord.unlock_time / 1000)).label("check_in"),
+        func.max(func.to_timestamp(LockRecord.unlock_time / 1000)).label("check_out")
+    ).filter(
+        LockRecord.open_type == 8
+    ).group_by(
+        LockRecord.username,
+        func.date(func.to_timestamp(LockRecord.unlock_time / 1000))
+    ).all()
+
+    for r in records:
+        # Kiểm tra xem đã có bản ghi cho ngày đó chưa
+        existing = db.query(Attendance).filter_by(
+            username=r.username,
+            work_date=r.work_date
+        ).first()
+
+        if not existing:
+            attendance = Attendance(
+                username=r.username,
+                work_date=r.work_date,
+                check_in=r.check_in,
+                check_out=r.check_out
+            )
+            db.add(attendance)
+
+    db.commit()
+    exists = db.query(Attendance).filter(
+    Attendance.username == r.username,
+    Attendance.work_date == r.work_date
+    ).first()
+
+    if not exists:
+        db.add(attendance)
+    
+    
+=== D:\smart-access-platform\app\services\sync_logs.py ===  
+from app.services.ttlock_service import get_lock_records
+from app.database import SessionLocal
+from app.models.lock_record import LockRecord
+
+def sync_logs(lock_id):
+
+    db = SessionLocal()
+
+    data = get_lock_records(lock_id)
+
+    for r in data["list"]:
+
+        record = LockRecord(
+            record_id=r["recordId"],
+            lock_id=r["lockId"],
+            username=r.get("username"),
+            unlock_time=r["lockDate"],
+            open_type = r.get("recordType")
+        )
+
+        db.add(record)
+
+    db.commit()
+    db.close()
+    print("INSERT:", r.get("username"), r.get("lockDate"))=== D:\smart-access-platform\app\services\ttlock_service.py ===  
+import requests
+import time
+from app.database import SessionLocal
+from app.models.lock_record import LockRecord
+CLIENT_ID = "89edf70de5f147858df1d0c2efc42f67"
+ACCESS_TOKEN = "75ff65bfc16ff3ece2210bf731cf4d11"
+
+def get_lock_records(lock_id):
+
+    url = "https://api.ttlock.com/v3/lockRecord/list"
+
+    data = {
+        "clientId": CLIENT_ID,
+        "accessToken": ACCESS_TOKEN,
+        "lockId": lock_id,
+        "pageNo": 1,
+        "pageSize": 20,
+        "date": int(time.time() * 1000)
+    }
+
+    response = requests.get(url, params=data)
+
+    print(response.text)
+
+    return response.json()
+def save_records(records):
+
+    db = SessionLocal()
+
+    for r in records:
+        record = LockRecord(
+            record_id=r["recordId"],
+            lock_id=r["lockId"],
+            username=r.get("username"),
+            unlock_time=r.get("lockDate"),
+            open_type=r.get("recordType")
+        )
+
+        db.add(record)
+
+    db.commit()
+    db.close()
